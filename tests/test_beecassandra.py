@@ -71,7 +71,9 @@ class FakeCassandra:
     def __init__(self, tables=(beecassandra.LOCK_TABLE,)):
         self.tables, self.lock, self.statements = {t: object() for t in tables}, None, []
         self.cluster = MagicMock()
-        self.cluster.metadata.keyspaces = {"ks": MagicMock(tables=self.tables)}
+        self.locks = {beecassandra.LOCK_TABLE: object()} if beecassandra.LOCK_TABLE in tables else {}
+        self.cluster.metadata.keyspaces = {"ks": MagicMock(tables=self.tables),
+                                           beecassandra.LOCK_KEYSPACE: MagicMock(tables=self.locks)}
         self.cluster.control_connection.wait_for_schema_agreement.return_value = True
 
     def execute(self, statement, params=None):
@@ -79,10 +81,11 @@ class FakeCassandra:
         self.statements.append(query)
         result = MagicMock()
         if "system_schema.tables" in query:
-            result.one.return_value = True if params[1] in self.tables else None
+            tables = self.locks if params[0] == beecassandra.LOCK_KEYSPACE else self.tables
+            result.one.return_value = True if params[1] in tables else None
         elif query.startswith("SELECT owner"):
             result.one.return_value = None if self.lock is None else MagicMock(owner=self.lock)
-        elif query.startswith("INSERT INTO ks." + beecassandra.LOCK_TABLE):
+        elif query.startswith("INSERT INTO beelib.table_locks"):
             result.was_applied = self.lock is None
             self.lock = self.lock or params[1]
         elif query.startswith("DELETE"):
@@ -137,7 +140,7 @@ class EnsureTableTests(unittest.TestCase):
 
         def applied_but_unknown(statement, params=None):
             result = execute(statement, params)
-            if str(getattr(statement, "query_string", statement)).startswith("INSERT INTO ks."):
+            if str(getattr(statement, "query_string", statement)).startswith("INSERT INTO beelib."):
                 raise Exception("CAS operation result is unknown")
             return result
 
@@ -145,6 +148,20 @@ class EnsureTableTests(unittest.TestCase):
         with patch.object(beecassandra.time, "sleep"), self.assertLogs(beecassandra.logger, "WARNING"):
             beecassandra.ensure_table(session, "ks.t", OPTIONS)
         self.assertEqual((session.count("CREATE TABLE"), session.lock), (1, None))
+
+    def test_without_permission_on_the_locks_it_creates_as_before_and_logs_an_error(self):
+        session = FakeCassandra()
+        execute = session.execute
+
+        def forbidden(statement, params=None):
+            if "table_locks" in str(getattr(statement, "query_string", statement)):
+                raise beecassandra.Unauthorized("no")
+            return execute(statement, params)
+
+        session.execute = forbidden
+        with self.assertLogs(beecassandra.logger, "ERROR"):
+            beecassandra.ensure_table(session, "ks.t", OPTIONS)
+        self.assertEqual(session.count("CREATE TABLE"), 1)
 
     def test_without_lock_table_it_creates_as_before_and_logs_an_error(self):
         session = FakeCassandra(tables=())

@@ -4,7 +4,7 @@ from cassandra.concurrent import execute_concurrent_with_args
 from cassandra.policies import DCAwareRoundRobinPolicy, ExponentialReconnectionPolicy
 from cassandra.query import SimpleStatement
 from cassandra import ConsistencyLevel
-from cassandra import OperationTimedOut, ReadTimeout, WriteTimeout
+from cassandra import OperationTimedOut, ReadTimeout, WriteTimeout, Unauthorized
 import datetime
 import logging
 import time
@@ -97,8 +97,9 @@ def __create_table__(session, table_name, options):
         logger.error(f"Error creating table {table_name}: {e}", extra={"cloudwatch": True})
 
 
-LOCK_TABLE = "beelib_table_locks"   # una per keyspace, creada un sol cop des d'un sol client (`create_lock_table`)
-LOCK_KEY = "schema"                 # un sol pany per keyspace: mai dos canvis d'esquema alhora
+LOCK_KEYSPACE = "beelib"            # keyspace propi: un cop per clúster, des d'un sol client (`create_lock_table`)
+LOCK_TABLE = "table_locks"
+LOCK_KEY = "schema"                 # un sol pany per a tot el clúster: mai dos canvis d'esquema alhora
 LOCK_TTL_SECONDS = 60               # si qui crea mor, el pany caduca sol
 LOCK_WAIT_SECONDS = 120             # espera màxima d'un altre procés abans de donar l'intent per fallat
 LOCK_POLL_SECONDS = 0.5
@@ -108,9 +109,11 @@ LOCK_POLL_SECONDS = 0.5
 _ready_tables = weakref.WeakKeyDictionary()
 
 
-def create_lock_table(session, keyspace):
-    """Un sol cop per keyspace i des d'UN SOL client: és la taula que serialitza la creació de la resta."""
-    session.execute(f"CREATE TABLE IF NOT EXISTS {keyspace}.{LOCK_TABLE} (name text PRIMARY KEY, owner text)")
+def create_lock_table(session, replication):
+    """Un sol cop per clúster i des d'UN SOL client: la taula que serialitza la creació de totes les altres.
+    `replication`: la del keyspace, p. ex. `{'class': 'NetworkTopologyStrategy', 'dc1': '3'}`."""
+    session.execute(f"CREATE KEYSPACE IF NOT EXISTS {LOCK_KEYSPACE} WITH replication = {dict(replication)}")
+    session.execute(f"CREATE TABLE IF NOT EXISTS {LOCK_KEYSPACE}.{LOCK_TABLE} (name text PRIMARY KEY, owner text)")
 
 
 def _table_metadata(session, keyspace, table):
@@ -132,8 +135,9 @@ def ensure_table(session, table_name, options):
     """Garanteix que la taula existeix i que es pot escriure-hi, creant-la un sol cop encara que molts processos la
     necessitin alhora: amb creacions simultànies, Cassandra dona per bones escriptures que després desapareixen.
 
-    El cas normal (taula ja comprovada) només mira memòria. Si no, qui agafa el pany del keyspace la crea i espera
-    l'acord d'esquema; la resta espera que el pany quedi lliure."""
+    El cas normal (taula ja comprovada) només mira memòria. Si no, qui agafa el pany del clúster la crea i espera
+    l'acord d'esquema; la resta espera que el pany quedi lliure. Sense la taula de panys (o sense permís) es crea com
+    abans i queda un error al log."""
     if "." not in table_name:
         __create_table__(session, table_name, options)
         return
@@ -142,20 +146,25 @@ def ensure_table(session, table_name, options):
     current = _table_metadata(session, keyspace, table)
     if current is not None and ready.get(table_name) is current:
         return
-    if _table_metadata(session, keyspace, LOCK_TABLE) is None and not _table_exists(session, keyspace, LOCK_TABLE):
-        if not _table_exists(session, keyspace, table):
-            logger.error(f"{keyspace}.{LOCK_TABLE} does not exist: creating {table_name} without lock",
-                         extra={"cloudwatch": True})
-            __create_table__(session, table_name, options)
+    unlocked = None
+    if _table_metadata(session, LOCK_KEYSPACE, LOCK_TABLE) is None and not _table_exists(session, LOCK_KEYSPACE,
+                                                                                        LOCK_TABLE):
+        unlocked = f"{LOCK_KEYSPACE}.{LOCK_TABLE} does not exist"
     else:
-        _create_with_lock(session, keyspace, table, table_name, options)
+        try:
+            _create_with_lock(session, keyspace, table, table_name, options)
+        except Unauthorized as e:
+            unlocked = f"no permission on {LOCK_KEYSPACE}.{LOCK_TABLE} ({e})"
+    if unlocked and not _table_exists(session, keyspace, table):
+        logger.error(f"{unlocked}: creating {table_name} without lock", extra={"cloudwatch": True})
+        __create_table__(session, table_name, options)
     current = _table_metadata(session, keyspace, table)
     if current is not None:
         ready[table_name] = current
 
 
 def _create_with_lock(session, keyspace, table, table_name, options):
-    lock = f"{keyspace}.{LOCK_TABLE}"
+    lock = f"{LOCK_KEYSPACE}.{LOCK_TABLE}"
     read_lock = SimpleStatement(f"SELECT owner FROM {lock} WHERE name = %s", consistency_level=ConsistencyLevel.SERIAL)
     owner = uuid.uuid4().hex
     deadline = time.monotonic() + LOCK_WAIT_SECONDS
@@ -174,8 +183,10 @@ def _create_with_lock(session, keyspace, table, table_name, options):
                 if session.execute(f"INSERT INTO {lock} (name, owner) VALUES (%s, %s) IF NOT EXISTS "
                                    f"USING TTL {LOCK_TTL_SECONDS}", (LOCK_KEY, owner)).was_applied:
                     break
+        except Unauthorized:
+            raise
         except Exception as e:
-            logger.warning(f"Could not take the table lock of {keyspace}, trying again: {e}")
+            logger.warning(f"Could not take the table lock, trying again: {e}")
         if time.monotonic() > deadline:
             raise OperationTimedOut(f"Timed out waiting for the creation of {table_name}")
         time.sleep(LOCK_POLL_SECONDS)
@@ -190,7 +201,7 @@ def _create_with_lock(session, keyspace, table, table_name, options):
         try:
             session.execute(f"DELETE FROM {lock} WHERE name = %s IF owner = %s", (LOCK_KEY, owner))
         except Exception as e:          # el pany caduca sol (TTL)
-            logger.warning(f"Could not release the table lock of {keyspace}: {e}")
+            logger.warning(f"Could not release the table lock: {e}")
 
 
 def save_to_cassandra(documents, table_name, session, options):
