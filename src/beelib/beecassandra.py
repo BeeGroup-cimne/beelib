@@ -3,10 +3,13 @@ from cassandra.cluster import Cluster, NoHostAvailable
 from cassandra.concurrent import execute_concurrent_with_args
 from cassandra.policies import DCAwareRoundRobinPolicy, ExponentialReconnectionPolicy
 from cassandra.query import SimpleStatement
+from cassandra import ConsistencyLevel
 from cassandra import OperationTimedOut, ReadTimeout, WriteTimeout
 import datetime
 import logging
 import time
+import uuid
+import weakref
 
 from beelib.beeretry import retry_with_backoff
 
@@ -94,8 +97,103 @@ def __create_table__(session, table_name, options):
         logger.error(f"Error creating table {table_name}: {e}", extra={"cloudwatch": True})
 
 
+LOCK_TABLE = "beelib_table_locks"   # una per keyspace, creada un sol cop des d'un sol client (`create_lock_table`)
+LOCK_KEY = "schema"                 # un sol pany per keyspace: mai dos canvis d'esquema alhora
+LOCK_TTL_SECONDS = 60               # si qui crea mor, el pany caduca sol
+LOCK_WAIT_SECONDS = 120             # espera màxima d'un altre procés abans de donar l'intent per fallat
+LOCK_POLL_SECONDS = 0.5
+
+# {session: {taula: metadades amb què es va donar per llesta}}. Si la taula s'esborra o es torna a crear, el driver canvia
+# l'objecte de metadades i es torna a comprovar.
+_ready_tables = weakref.WeakKeyDictionary()
+
+
+def create_lock_table(session, keyspace):
+    """Un sol cop per keyspace i des d'UN SOL client: és la taula que serialitza la creació de la resta."""
+    session.execute(f"CREATE TABLE IF NOT EXISTS {keyspace}.{LOCK_TABLE} (name text PRIMARY KEY, owner text)")
+
+
+def _table_metadata(session, keyspace, table):
+    keyspace_meta = session.cluster.metadata.keyspaces.get(keyspace)
+    return keyspace_meta.tables.get(table) if keyspace_meta else None
+
+
+def _table_exists(session, keyspace, table):
+    return session.execute("SELECT table_name FROM system_schema.tables WHERE keyspace_name = %s AND table_name = %s",
+                           (keyspace, table)).one() is not None
+
+
+def _wait_schema_agreement(session):
+    if not session.cluster.control_connection.wait_for_schema_agreement():
+        raise OperationTimedOut("Cassandra schema agreement not reached")
+
+
+def ensure_table(session, table_name, options):
+    """Garanteix que la taula existeix i que es pot escriure-hi, creant-la un sol cop encara que molts processos la
+    necessitin alhora: amb creacions simultànies, Cassandra dona per bones escriptures que després desapareixen.
+
+    El cas normal (taula ja comprovada) només mira memòria. Si no, qui agafa el pany del keyspace la crea i espera
+    l'acord d'esquema; la resta espera que el pany quedi lliure."""
+    if "." not in table_name:
+        __create_table__(session, table_name, options)
+        return
+    keyspace, table = table_name.lower().split(".", 1)
+    ready = _ready_tables.setdefault(session, {})
+    current = _table_metadata(session, keyspace, table)
+    if current is not None and ready.get(table_name) is current:
+        return
+    if _table_metadata(session, keyspace, LOCK_TABLE) is None and not _table_exists(session, keyspace, LOCK_TABLE):
+        if not _table_exists(session, keyspace, table):
+            logger.error(f"{keyspace}.{LOCK_TABLE} does not exist: creating {table_name} without lock",
+                         extra={"cloudwatch": True})
+            __create_table__(session, table_name, options)
+    else:
+        _create_with_lock(session, keyspace, table, table_name, options)
+    current = _table_metadata(session, keyspace, table)
+    if current is not None:
+        ready[table_name] = current
+
+
+def _create_with_lock(session, keyspace, table, table_name, options):
+    lock = f"{keyspace}.{LOCK_TABLE}"
+    read_lock = SimpleStatement(f"SELECT owner FROM {lock} WHERE name = %s", consistency_level=ConsistencyLevel.SERIAL)
+    owner = uuid.uuid4().hex
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    while True:
+        # Amb molts processos competint, llegir o agafar el pany pot fallar ("CAS operation result is unknown"): es torna a
+        # provar aquí, sense gastar els intents del desat.
+        try:
+            holder = session.execute(read_lock, (LOCK_KEY,)).one()
+            if holder is not None and holder.owner == owner:
+                break                   # l'INSERT va fallar però sí que s'havia aplicat: el pany és nostre
+            # Taula visible i ningú creant res: llesta. Amb el pany agafat, pot ser que encara s'estigui propagant.
+            if holder is None:
+                if _table_exists(session, keyspace, table):
+                    _wait_schema_agreement(session)
+                    return
+                if session.execute(f"INSERT INTO {lock} (name, owner) VALUES (%s, %s) IF NOT EXISTS "
+                                   f"USING TTL {LOCK_TTL_SECONDS}", (LOCK_KEY, owner)).was_applied:
+                    break
+        except Exception as e:
+            logger.warning(f"Could not take the table lock of {keyspace}, trying again: {e}")
+        if time.monotonic() > deadline:
+            raise OperationTimedOut(f"Timed out waiting for the creation of {table_name}")
+        time.sleep(LOCK_POLL_SECONDS)
+    try:
+        if not _table_exists(session, keyspace, table):     # algú l'ha creada entre la comprovació i el pany
+            __create_table__(session, table_name, options)
+            logger.info(f"Created table {table_name}", extra={"cloudwatch": True})
+        _wait_schema_agreement(session)
+        if not _table_exists(session, keyspace, table):
+            raise CassandraSaveError(f"Table {table_name} could not be created")
+    finally:
+        try:
+            session.execute(f"DELETE FROM {lock} WHERE name = %s IF owner = %s", (LOCK_KEY, owner))
+        except Exception as e:          # el pany caduca sol (TTL)
+            logger.warning(f"Could not release the table lock of {keyspace}: {e}")
+
+
 def save_to_cassandra(documents, table_name, session, options):
-    __create_table__(session, table_name, options)
     key_columns = [k for k, _ in options['columns'].items()]
     table_columns = options['partition_rows']['rows'] + options['sort_row']['rows'] + key_columns
     keys_query = ",".join(table_columns)
@@ -123,15 +221,16 @@ def save_to_cassandra(documents, table_name, session, options):
                         col_value[field] = doc[field]
             l.append(col_value)
         docs.append(tuple(l))
-    _insert_with_retries(session, insert_query, docs, table_name)
+    _insert_with_retries(session, insert_query, docs, table_name, options)
 
 
-def _insert_with_retries(session, insert_query, docs, table_name):
+def _insert_with_retries(session, insert_query, docs, table_name, options):
     """Insereix `docs` i reintenta només les files que fallen (els INSERT són idempotents). Si al final en queda alguna,
     ho escriu al log i aixeca `CassandraSaveError`."""
     pending, error, delay = docs, None, SAVE_RETRY_DELAY
     for attempt in range(1, SAVE_ATTEMPTS + 1):
         try:
+            ensure_table(session, table_name, options)
             insert_q = session.prepare(insert_query)
             results = execute_concurrent_with_args(session, insert_q, pending, concurrency=100,
                                                    raise_on_first_error=False)
