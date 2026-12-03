@@ -5,6 +5,8 @@ from cassandra.policies import DCAwareRoundRobinPolicy, ExponentialReconnectionP
 from cassandra.query import SimpleStatement
 from cassandra import OperationTimedOut, ReadTimeout, WriteTimeout
 import datetime
+import logging
+import time
 
 from beelib.beeretry import retry_with_backoff
 
@@ -12,6 +14,14 @@ from beelib.beeretry import retry_with_backoff
 # nodes; aixo cobreix nomes el moment en que NO hi ha cap node disponible
 # (reinici/rotacio del cluster) en fer connect() o una query concreta.
 CASSANDRA_TRANSIENT_EXCEPTIONS = (NoHostAvailable, OperationTimedOut, ReadTimeout, WriteTimeout)
+
+logger = logging.getLogger(__name__)
+SAVE_ATTEMPTS = 4          # intents d'inserció (el primer i tres reintents)
+SAVE_RETRY_DELAY = 1       # segons abans del primer reintent; es dobla cada vegada
+
+
+class CassandraSaveError(Exception):
+    """Alguna fila no s'ha pogut desar: qui crida ho ha de saber."""
 
 
 def get_session(cassandra_connection, **retry_kwargs):
@@ -81,7 +91,7 @@ def __create_table__(session, table_name, options):
     try:
         session.execute(query_create_taula)
     except Exception as e:
-        print(f"Error creant la taula: {e}")
+        logger.error(f"Error creating table {table_name}: {e}", extra={"cloudwatch": True})
 
 
 def save_to_cassandra(documents, table_name, session, options):
@@ -113,14 +123,33 @@ def save_to_cassandra(documents, table_name, session, options):
                         col_value[field] = doc[field]
             l.append(col_value)
         docs.append(tuple(l))
-    try:
-        insert_q = session.prepare(insert_query)
-        results = execute_concurrent_with_args(session, insert_q, docs, concurrency=100)
-        for (success, result) in results:
-            if not success:
-                print("Error en una inserció:", result)
-    except Exception as e:
-        print(f"Error inserint les dades: {e}")
+    _insert_with_retries(session, insert_query, docs, table_name)
+
+
+def _insert_with_retries(session, insert_query, docs, table_name):
+    """Insereix `docs` i reintenta només les files que fallen (els INSERT són idempotents). Si al final en queda alguna,
+    ho escriu al log i aixeca `CassandraSaveError`."""
+    pending, error, delay = docs, None, SAVE_RETRY_DELAY
+    for attempt in range(1, SAVE_ATTEMPTS + 1):
+        try:
+            insert_q = session.prepare(insert_query)
+            results = execute_concurrent_with_args(session, insert_q, pending, concurrency=100,
+                                                   raise_on_first_error=False)
+            failed = [(doc, result) for doc, (success, result) in zip(pending, results) if not success]
+            pending = [doc for doc, _ in failed]
+            error = failed[-1][1] if failed else None
+        except Exception as e:
+            error = e
+        if error is None:
+            return
+        if attempt < SAVE_ATTEMPTS:
+            logger.warning(f"Cassandra insert into {table_name} failed for {len(pending)} row(s), "
+                           f"attempt {attempt}/{SAVE_ATTEMPTS}: {error}")
+            time.sleep(delay)
+            delay *= 2
+    logger.error(f"Cassandra insert into {table_name} lost {len(pending)} row(s): {error}",
+                 extra={"cloudwatch": True})
+    raise CassandraSaveError(f"{len(pending)} row(s) not saved into {table_name}: {error}")
 
 
 def __parse_query_parameters__(parameter):
